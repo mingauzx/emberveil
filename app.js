@@ -132,7 +132,10 @@ if (env.DISCORD_TOKEN) {
   const string = (name, description, max_length = 80) => ({ type: 3, name, description, required: true, max_length });
   const user = { type: 6, name: 'jogador', description: 'Membro do time', required: true };
   const score = (name, description) => ({ type: 4, name, description, required: true, min_value: 0, max_value: 999 });
+  const live = twitchAlerts(db, client, env.DISCORD_GUILD_ID, null);
   const commands = [
+    { name: 'live-ativar', description: 'Receber os avisos da Twitch do mingauvlr neste canal', default_member_permissions: '32' },
+    { name: 'live-pausar', description: 'Pausar os avisos da Twitch do mingauvlr', default_member_permissions: '32' },
     { name: 'treino', description: 'Agenda do time', options: [
       { type: 1, name: 'marcar', description: 'Publicar um treino ou scrim', options: [
         string('titulo', 'Título ou adversário'), string('data', 'Data com fuso, ex. 2027-01-10T20:00-04:00', 30)
@@ -162,6 +165,8 @@ if (env.DISCORD_TOKEN) {
   const announceResults = resultAnnouncements(db, client, Routes.channelMessages,
     env.DISCORD_GUILD_ID, env.RESULTS_CHANNEL_ID || '1575361261993201757', env.PUBLIC_URL && new URL(resultsBannerPath, env.PUBLIC_URL).href);
   client.once(Events.ClientReady, async ready => {
+    void live.poll();
+    setInterval(live.poll, 60000).unref();
     void announceResults();
     try {
       const guild = await ready.guilds.fetch(env.DISCORD_GUILD_ID);
@@ -201,6 +206,20 @@ if (env.DISCORD_TOKEN) {
       return reply(i, 'Este comando é reservado à staff do time.');
     }
 
+    if (i.commandName === 'live-pausar') {
+      live.set(null);
+      return reply(i, 'Avisos do mingauvlr pausados.');
+    }
+    if (i.commandName === 'live-ativar') {
+      const channel = i.channel;
+      const perms = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks];
+      if (!channel || ![0, 5].includes(channel.type) || !channel.permissionsFor(client.user)?.has(perms)
+          || !i.memberPermissions?.has(PermissionFlagsBits.SendMessages)) {
+        return reply(i, 'Escolha um canal de texto em que o bot possa enviar mensagens e incorporar links.');
+      }
+      live.set(channel.id);
+      return reply(i, 'Avisos do mingauvlr ativados em <#' + channel.id + '>, sem menções.');
+    }
     const option = name => i.options.getString(name, true).trim();
     if (i.commandName === 'treino') {
       const title = option('titulo');
@@ -290,4 +309,68 @@ if (env.DISCORD_TOKEN) {
   });
   client.on(Events.Error, error => console.error('Erro no Discord:', error.message));
   await client.login(env.DISCORD_TOKEN);
+}
+
+function twitchAlerts(db, client, guildId, initialChannel) {
+  db.exec('CREATE TABLE IF NOT EXISTS twitch_alert (login TEXT PRIMARY KEY, channel TEXT, started INTEGER, misses INTEGER DEFAULT 0)');
+  const login = 'mingauvlr';
+  db.prepare('INSERT OR IGNORE INTO twitch_alert(login, channel) VALUES (?, ?)').run(login, initialChannel || null);
+  const state = () => db.prepare('SELECT * FROM twitch_alert WHERE login=?').get(login);
+  let busy = false, previous;
+  async function poll() {
+    if (busy) return;
+    busy = true;
+    try {
+      const response = await fetch('https://decapi.me/twitch/uptime/' + login, { signal: AbortSignal.timeout(10000) });
+      if (!response.ok) throw Error('HTTP ' + response.status);
+      const uptime = (await response.text()).trim();
+      const row = state();
+      const offline = /^(?:mingauvlr (?:is (?:currently )?)?)?offline[.!]?$/i.test(uptime);
+      if (!offline && !/^\d+ (?:days?|hours?|minutes?|seconds?)(?:,? (?:and )?\d+ (?:days?|hours?|minutes?|seconds?))*$/i.test(uptime)) {
+        throw Error('Resposta inesperada: ' + uptime.slice(0, 85));
+      }
+      const status = (offline ? 'offline' : 'online') + (row.channel ? ' / canal ' + row.channel : ' / aguardando canal');
+      if (status !== previous) console.log('[Twitch] ' + status);
+      previous = status;
+      if (offline) {
+        if (row.started) db.prepare('UPDATE twitch_alert SET misses=misses+1, started=CASE WHEN misses>=1 THEN NULL ELSE started END WHERE login=?').run(login);
+        return;
+      }
+      if (row.misses) db.prepare('UPDATE twitch_alert SET misses=0 WHERE login=?').run(login);
+      if (!row.channel) return;
+      let seconds = 0;
+      for (const [, count, unit] of uptime.toLowerCase().matchAll(/(\d+) (day|hour|minute|second)/g)) {
+        seconds += Number(count) * ({day:86400,hour:3600,minute:60,second:1})[unit];
+      }
+      const start = Math.round(Date.now()/1000) - seconds;
+      if (row.started && start <= row.started + 180) return;
+      const channel = await client.guilds.cache.get(guildId).channels.fetch(row.channel);
+      if (!channel || ![0,5].includes(channel.type)) throw Error('Canal de texto indisponível');
+      if (state().channel !== row.channel) return;
+      const url = 'https://www.twitch.tv/' + login;
+      await channel.send({
+        allowedMentions: { parse: [] },
+        nonce: 'ev-live-' + Math.round(start/60), enforceNonce: true,
+        embeds: [{
+          color: 0x9146ff, author: { name: 'EMBER VEIL  •  TWITCH' },
+          title: '🔴 Mingau tá ao vivo!', url,
+          description: 'Bora acompanhar a live e dar um salve no chat?\n\nComeçou <t:' + start + ':R>.',
+          image: { url: 'https://static-cdn.jtvnw.net/previews-ttv/live_user_mingauvlr-1280x720.jpg?v=' + start }
+        }],
+        components: [{ type: 1, components: [{ type: 2, style: 5, label: 'Assistir na Twitch', url }] }]
+      });
+      db.prepare('UPDATE twitch_alert SET started=?, misses=0 WHERE login=?').run(start, login);
+      console.log('[Twitch] Aviso publicado.');
+    } catch (error) {
+      if (previous !== error.message) console.warn('[Twitch]', error.message);
+      previous = error.message;
+    } finally { busy = false; }
+  }
+  return {
+    poll,
+    set(channel) {
+      db.prepare('UPDATE twitch_alert SET channel=? WHERE login=?').run(channel, login);
+      if (channel) void poll();
+    }
+  };
 }

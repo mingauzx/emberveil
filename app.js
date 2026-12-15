@@ -332,7 +332,80 @@ function twitchAlerts(db, client, guildId, initialChannel) {
   }
   db.prepare('UPDATE twitch_alert SET channel=?, destination_initialized=1 WHERE login=? AND destination_initialized=0').run(initialChannel, login);
   const state = () => db.prepare('SELECT * FROM twitch_alert WHERE login=?').get(login);
-  let busy = false, previous;
+  db.exec(`CREATE TABLE IF NOT EXISTS twitch_post (
+    login TEXT PRIMARY KEY, channel TEXT, message TEXT, title TEXT, game TEXT, ended INTEGER
+  )`);
+  const post = () => db.prepare('SELECT * FROM twitch_post WHERE login=?').get(login);
+  const save = db.prepare('INSERT OR REPLACE INTO twitch_post(login,channel,message,title,game) VALUES (?,?,?,?,?)');
+  const url = 'https://www.twitch.tv/' + login;
+  const quiet = { allowedMentions: { parse: [] } };
+  const channelFor = id => client.guilds.cache.get(guildId).channels.fetch(id);
+  async function info(key) {
+    try {
+      const result = await fetch('https://decapi.me/twitch/' + key + '/' + login, { signal: AbortSignal.timeout(4500) });
+      if (!result.ok) return '';
+      const value = (await result.text()).trim();
+      if (/^(?:error|unknown|<|rate limit|unable|failed|internal server|no game|not found|please |too many|this channel)/i.test(value)) return '';
+      return value.replace(/[\r\n]+/g, ' ').slice(0, 200);
+    } catch { return ''; }
+  }
+  const details = () => Promise.all([info('title'), info('game')]);
+  function duration(start, end) {
+    const minutes = Math.max(1, Math.round((end - start)/60));
+    return (minutes >= 60 ? Math.floor(minutes/60) + 'h ' : '') + minutes%60 + 'min';
+  }
+  function card(start, data, end) {
+    const link = end ? url + '/videos' : url;
+    const field = (name, value) => ({ name, value, inline: true });
+    const fields = [field('Início', '<t:' + start + ':t>')];
+    if (end) fields.push(field('Fim', '<t:' + end + ':t>'), field('Duração aproximada', duration(start, end)));
+    else fields.push(field('Categoria', data.game || 'Twitch'), field('Canal', '[mingauvlr](' + url + ')'));
+    return {
+      ...quiet,
+      embeds: [{
+        color: end ? 0x586574 : 0x9146ff,
+        author: { name: 'EMBER VEIL   /   ' + (end ? 'LIVE ENCERRADA' : '🔴 AO VIVO NA TWITCH') },
+        title: data.title || (end ? 'Mingau encerrou a live' : 'Mingau tá ao vivo!'), url: link,
+        description: end ? 'Valeu pela companhia, chat! 💜 Até a próxima.' : '**Mingau** tá ao vivo! Cola no chat e manda um salve 💜',
+        fields,
+        ...(!end && { image: { url: 'https://static-cdn.jtvnw.net/previews-ttv/live_user_mingauvlr-1280x720.jpg?v=' + start } }),
+        footer: { text: end ? 'mingauvlr  •  ' + (data.game || 'Twitch') : 'Ember Veil  •  mingauvlr' },
+        timestamp: new Date((end || start)*1000).toISOString()
+      }],
+      components: [{ type: 1, components: [{ type: 2, style: 5, label: end ? 'Ver vídeos do canal' : 'Assistir ao vivo', url: link }] }]
+    };
+  }
+  async function recover(row) {
+    const channel = await channelFor(row.channel);
+    const recent = await channel.messages.fetch({ limit: 100 });
+    const msg = recent.find(m => m.author.id === client.user.id && m.embeds[0]?.url === url &&
+      m.embeds[0]?.description?.includes('<t:' + row.started + ':R>'));
+    if (!msg) return;
+    const [title, game] = await details();
+    save.run(login, row.channel, msg.id, title, game);
+    await msg.edit({ ...card(row.started, { title, game }), content: null });
+    console.log('[Twitch] Aviso anterior atualizado.');
+  }
+  async function finish(row, now) {
+    const data = post();
+    if (data && row.channel === data.channel) {
+      const channel = await channelFor(data.channel);
+      const end = data.ended || now;
+      try {
+        await channel.messages.edit(data.message, { ...card(row.started, data, end), content: null });
+      } catch (error) {
+        if (error.code !== 10008) throw error;
+      }
+      if (state().channel === data.channel) {
+        await channel.send({ ...quiet, nonce: 'ev-end-' + row.started, enforceNonce: true,
+          content: '🟣 **Mingau encerrou a live** depois de aproximadamente **' + duration(row.started, end) + '**. Valeu a todo mundo que colou! 💜' });
+        console.log('[Twitch] Encerramento publicado.');
+      }
+    }
+    db.prepare('DELETE FROM twitch_post WHERE login=?').run(login);
+    db.prepare('UPDATE twitch_alert SET started=NULL, misses=0 WHERE login=?').run(login);
+  }
+  let busy = false, previous, attempted;
   async function poll() {
     if (busy) return;
     busy = true;
@@ -348,35 +421,41 @@ function twitchAlerts(db, client, guildId, initialChannel) {
       const status = (offline ? 'offline' : 'online') + (row.channel ? ' / canal ' + row.channel : ' / aguardando canal');
       if (status !== previous) console.log('[Twitch] ' + status);
       previous = status;
+      const now = Math.round(Date.now()/1000);
+      if (row.started && row.channel && !post() && attempted !== row.started) {
+        attempted = row.started;
+        try { await recover(row); }
+        catch (error) { console.warn('[Twitch] Recuperação:', error.message); }
+      }
       if (offline) {
-        if (row.started) db.prepare('UPDATE twitch_alert SET misses=misses+1, started=CASE WHEN misses>=1 THEN NULL ELSE started END WHERE login=?').run(login);
+        if (!row.started) return;
+        if (row.misses) return await finish(row, now);
+        db.prepare('UPDATE twitch_post SET ended=? WHERE login=?').run(now, login);
+        db.prepare('UPDATE twitch_alert SET misses=1 WHERE login=?').run(login);
         return;
       }
-      if (row.misses) db.prepare('UPDATE twitch_alert SET misses=0 WHERE login=?').run(login);
+      if (row.misses) {
+        db.prepare('UPDATE twitch_alert SET misses=0 WHERE login=?').run(login);
+        db.prepare('UPDATE twitch_post SET ended=NULL WHERE login=?').run(login);
+      }
       if (!row.channel) return;
       let seconds = 0;
       for (const [, count, unit] of uptime.toLowerCase().matchAll(/(\d+) (day|hour|minute|second)/g)) {
         seconds += Number(count) * ({day:86400,hour:3600,minute:60,second:1})[unit];
       }
-      const start = Math.round(Date.now()/1000) - seconds;
+      const start = now - seconds;
       if (row.started && start <= row.started + 180) return;
-      const channel = await client.guilds.cache.get(guildId).channels.fetch(row.channel);
+      if (row.started) await finish(row, start);
+      const channel = await channelFor(row.channel);
       if (!channel || ![0,5].includes(channel.type)) throw Error('Canal de texto indisponível');
+      const [title, game] = await details();
       if (state().channel !== row.channel) return;
-      const url = 'https://www.twitch.tv/' + login;
-      await channel.send({
-        ...(row.channel === initialChannel
-          ? { content: '@here', allowedMentions: { parse: ['everyone'] } }
-          : { allowedMentions: { parse: [] } }),
-        nonce: 'ev-live-' + Math.round(start/60), enforceNonce: true,
-        embeds: [{
-          color: 0x9146ff, author: { name: 'EMBER VEIL  •  TWITCH' },
-          title: '🔴 Mingau tá ao vivo!', url,
-          description: 'Bora acompanhar a live e dar um salve no chat?\n\nComeçou <t:' + start + ':R>.',
-          image: { url: 'https://static-cdn.jtvnw.net/previews-ttv/live_user_mingauvlr-1280x720.jpg?v=' + start }
-        }],
-        components: [{ type: 1, components: [{ type: 2, style: 5, label: 'Assistir na Twitch', url }] }]
+      const sent = await channel.send({
+        ...card(start, { title, game }),
+        ...(row.channel === initialChannel && { content: '@here', allowedMentions: { parse: ['everyone'] } }),
+        nonce: 'ev-live-' + Math.round(start/60), enforceNonce: true
       });
+      save.run(login, channel.id, sent.id, title, game);
       db.prepare('UPDATE twitch_alert SET started=?, misses=0 WHERE login=?').run(start, login);
       console.log('[Twitch] Aviso publicado.');
     } catch (error) {

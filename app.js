@@ -177,7 +177,7 @@ if (env.DISCORD_TOKEN) {
       }).catch(error => console.warn('[Twitch] Canal indisponível:', error.message));
     }
     void live.poll();
-    setInterval(live.poll, 60000).unref();
+    setInterval(live.poll, 30000).unref();
     void announceResults();
     try {
       const guild = await ready.guilds.fetch(env.DISCORD_GUILD_ID);
@@ -402,22 +402,56 @@ function twitchAlerts(db, client, guildId, initialChannel) {
         console.log('[Twitch] Encerramento publicado.');
       }
     }
+    db.prepare('INSERT OR REPLACE INTO twitch_closed VALUES (?,?)').run(login, row.started);
     db.prepare('DELETE FROM twitch_post WHERE login=?').run(login);
     db.prepare('UPDATE twitch_alert SET started=NULL, misses=0 WHERE login=?').run(login);
   }
-  let busy = false, previous, attempted;
-  async function poll() {
-    if (busy) return;
-    busy = true;
-    try {
+  db.exec('CREATE TABLE IF NOT EXISTS twitch_closed(login TEXT PRIMARY KEY, started INTEGER)');
+  async function decapi() {
       const response = await fetch('https://decapi.me/twitch/uptime/' + login, { signal: AbortSignal.timeout(10000) });
       if (!response.ok) throw Error('HTTP ' + response.status);
       const uptime = (await response.text()).trim();
-      const row = state();
+
       const offline = /^(?:mingauvlr (?:is (?:currently )?)?)?offline[.!]?$/i.test(uptime);
       if (!offline && !/^\d+ (?:days?|hours?|minutes?|seconds?)(?:,? (?:and )?\d+ (?:days?|hours?|minutes?|seconds?))*$/i.test(uptime)) {
         throw Error('Resposta inesperada: ' + uptime.slice(0, 85));
       }
+      if (offline) return null;
+      let seconds = 0;
+      for (const [, count, unit] of uptime.toLowerCase().matchAll(/(\d+) (day|hour|minute|second)/g)) {
+        seconds += Number(count) * ({day:86400,hour:3600,minute:60,second:1})[unit];
+      }
+      return { start: Math.round(Date.now()/1000) - seconds };
+  }
+  async function ivr() {
+    const res = await fetch('https://api.ivr.fi/v2/twitch/user?login=' + login, { signal: AbortSignal.timeout(5500) });
+    if (!res.ok) throw Error('HTTP ' + res.status);
+    const user = (await res.json()).find(u => u.login?.toLowerCase() === login);
+    if (!user || user.stream === undefined) throw Error('Perfil indisponível');
+    if (user.stream === null) return null;
+    const stream = user.stream;
+    const start = Math.round(Date.parse(stream.createdAt || stream.startedAt)/1000);
+    if (!Number.isFinite(start) || start > Date.now()/1000 + 30 || start < Date.now()/1000 - 604800) {
+      throw Error('Horário inválido: ' + Object.keys(stream).join(','));
+    }
+    return { start, title: stream.title, game: stream.game?.displayName || stream.game?.name };
+  }
+  let busy = false, previous, attempted, lastSources;
+  async function poll() {
+    if (busy) return;
+    busy = true;
+    try {
+      const results = await Promise.allSettled([ivr(), decapi()]);
+      const row = state();
+      const closed = db.prepare('SELECT started FROM twitch_closed WHERE login=?').get(login)?.started || 0;
+      const sources = results.map(r => r.status === 'rejected' ? r.reason.message : r.value ? 'online' : 'offline');
+      const sourceLog = 'IVR=' + sources[0] + ' DecAPI=' + sources[1];
+      if (sourceLog !== lastSources) console.log('[Twitch] ' + sourceLog);
+      lastSources = sourceLog;
+      const current = results.map(r => r.value).filter(v => v && v.start > closed + 5)
+        .sort((a,b) => b.start - a.start)[0];
+      if (!current && results.every(r => r.status === 'rejected')) return;
+      const offline = !current;
       const status = (offline ? 'offline' : 'online') + (row.channel ? ' / canal ' + row.channel : ' / aguardando canal');
       if (status !== previous) console.log('[Twitch] ' + status);
       previous = status;
@@ -429,7 +463,10 @@ function twitchAlerts(db, client, guildId, initialChannel) {
       }
       if (offline) {
         if (!row.started) return;
-        if (row.misses) return await finish(row, now);
+        if (row.misses) {
+          if (now - (post()?.ended ?? 0) >= 55) await finish(row, now);
+          return;
+        }
         db.prepare('UPDATE twitch_post SET ended=? WHERE login=?').run(now, login);
         db.prepare('UPDATE twitch_alert SET misses=1 WHERE login=?').run(login);
         return;
@@ -439,16 +476,12 @@ function twitchAlerts(db, client, guildId, initialChannel) {
         db.prepare('UPDATE twitch_post SET ended=NULL WHERE login=?').run(login);
       }
       if (!row.channel) return;
-      let seconds = 0;
-      for (const [, count, unit] of uptime.toLowerCase().matchAll(/(\d+) (day|hour|minute|second)/g)) {
-        seconds += Number(count) * ({day:86400,hour:3600,minute:60,second:1})[unit];
-      }
-      const start = now - seconds;
+      const start = current.start;
       if (row.started && start <= row.started + 180) return;
       if (row.started) await finish(row, start);
       const channel = await channelFor(row.channel);
       if (!channel || ![0,5].includes(channel.type)) throw Error('Canal de texto indisponível');
-      const [title, game] = await details();
+      const [title, game] = current.title && current.game ? [String(current.title).slice(0, 200), String(current.game).slice(0, 100)] : await details();
       if (state().channel !== row.channel) return;
       const sent = await channel.send({
         ...card(start, { title, game }),
@@ -457,7 +490,7 @@ function twitchAlerts(db, client, guildId, initialChannel) {
       });
       save.run(login, channel.id, sent.id, title, game);
       db.prepare('UPDATE twitch_alert SET started=?, misses=0 WHERE login=?').run(start, login);
-      console.log('[Twitch] Aviso publicado.');
+      console.log('[Twitch] Aviso publicado.', sent.id);
     } catch (error) {
       if (previous !== error.message) console.warn('[Twitch]', error.message);
       previous = error.message;

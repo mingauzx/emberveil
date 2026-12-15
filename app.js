@@ -132,7 +132,8 @@ if (env.DISCORD_TOKEN) {
   const string = (name, description, max_length = 80) => ({ type: 3, name, description, required: true, max_length });
   const user = { type: 6, name: 'jogador', description: 'Membro do time', required: true };
   const score = (name, description) => ({ type: 4, name, description, required: true, min_value: 0, max_value: 999 });
-  const live = twitchAlerts(db, client, env.DISCORD_GUILD_ID, null);
+  const hereChannel = '1555308399409889411';
+  const live = twitchAlerts(db, client, env.DISCORD_GUILD_ID, hereChannel);
   const commands = [
     { name: 'live-ativar', description: 'Receber os avisos da Twitch do mingauvlr neste canal', default_member_permissions: '32' },
     { name: 'live-pausar', description: 'Pausar os avisos da Twitch do mingauvlr', default_member_permissions: '32' },
@@ -165,6 +166,16 @@ if (env.DISCORD_TOKEN) {
   const announceResults = resultAnnouncements(db, client, Routes.channelMessages,
     env.DISCORD_GUILD_ID, env.RESULTS_CHANNEL_ID || '1575361261993201757', env.PUBLIC_URL && new URL(resultsBannerPath, env.PUBLIC_URL).href);
   client.once(Events.ClientReady, async ready => {
+    const target = live.target();
+    if (target) {
+      void ready.guilds.cache.get(env.DISCORD_GUILD_ID)?.channels.fetch(target).then(channel => {
+        const permissions = channel.permissionsFor(ready.user);
+        const required = ['ViewChannel', 'SendMessages', 'EmbedLinks'];
+        if (target === hereChannel) required.push('MentionEveryone');
+        const missing = required.filter(key => !permissions?.has(PermissionFlagsBits[key]));
+        console.log('[Twitch] Canal', target, 'tipo', channel.type, 'permissões faltantes:', missing.join(', ') || 'nenhuma');
+      }).catch(error => console.warn('[Twitch] Canal indisponível:', error.message));
+    }
     void live.poll();
     setInterval(live.poll, 60000).unref();
     void announceResults();
@@ -218,7 +229,7 @@ if (env.DISCORD_TOKEN) {
         return reply(i, 'Escolha um canal de texto em que o bot possa enviar mensagens e incorporar links.');
       }
       live.set(channel.id);
-      return reply(i, 'Avisos do mingauvlr ativados em <#' + channel.id + '>, sem menções.');
+      return reply(i, 'Avisos do mingauvlr ativados em <#' + channel.id + (channel.id === hereChannel ? '>, com @here.' : '>, sem menções.'));
     }
     const option = name => i.options.getString(name, true).trim();
     if (i.commandName === 'treino') {
@@ -315,6 +326,11 @@ function twitchAlerts(db, client, guildId, initialChannel) {
   db.exec('CREATE TABLE IF NOT EXISTS twitch_alert (login TEXT PRIMARY KEY, channel TEXT, started INTEGER, misses INTEGER DEFAULT 0)');
   const login = 'mingauvlr';
   db.prepare('INSERT OR IGNORE INTO twitch_alert(login, channel) VALUES (?, ?)').run(login, initialChannel || null);
+  // Apply the requested destination once, preserving later pauses and channel changes.
+  if (!db.prepare('PRAGMA table_info(twitch_alert)').all().some(c => c.name === 'destination_initialized')) {
+    db.exec('ALTER TABLE twitch_alert ADD COLUMN destination_initialized INTEGER DEFAULT 0');
+  }
+  db.prepare('UPDATE twitch_alert SET channel=?, destination_initialized=1 WHERE login=? AND destination_initialized=0').run(initialChannel, login);
   const state = () => db.prepare('SELECT * FROM twitch_alert WHERE login=?').get(login);
   let busy = false, previous;
   async function poll() {
@@ -349,7 +365,9 @@ function twitchAlerts(db, client, guildId, initialChannel) {
       if (state().channel !== row.channel) return;
       const url = 'https://www.twitch.tv/' + login;
       await channel.send({
-        allowedMentions: { parse: [] },
+        ...(row.channel === initialChannel
+          ? { content: '@here', allowedMentions: { parse: ['everyone'] } }
+          : { allowedMentions: { parse: [] } }),
         nonce: 'ev-live-' + Math.round(start/60), enforceNonce: true,
         embeds: [{
           color: 0x9146ff, author: { name: 'EMBER VEIL  •  TWITCH' },
@@ -368,6 +386,7 @@ function twitchAlerts(db, client, guildId, initialChannel) {
   }
   return {
     poll,
+    target: () => state().channel,
     set(channel) {
       db.prepare('UPDATE twitch_alert SET channel=? WHERE login=?').run(channel, login);
       if (channel) void poll();
